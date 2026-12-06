@@ -1,0 +1,1116 @@
+---
+title: "Predicting Missed Service Deadlines for NYC 311 Requests"
+output:
+  pdf_document:
+    toc: true
+date: "2026-11-09"
+params:
+  rebuild_weather_svi: false
+---
+
+## 1. Study design and inputs
+
+Can city agencies predict which requests will miss a published service deadline? Among comparable requests, do observed and predicted miss rates differ by neighborhood social vulnerability?
+
+We study Heat/Hot Water, Rodent, and Street Condition requests. We train on 2020–2024 and reserve 2025 requests created through December 24 for evaluation. The primary outcome compares recorded closure with the 2024 SLA snapshot. The seven-day outcome covers the broader set of requests. Recorded closure is an administrative outcome. The SLA and 2022 SVI snapshots may not represent conditions throughout the study period.
+
+Run from the project directory containing `data_processed/`. The default run uses the existing weather/SVI files, the SLA CSV, and the monthly lookup files. Missing lookup months are downloaded and saved individually. Section 2 documents how to regenerate the weather/SVI files from the saved 311 extracts and the original weather and SVI inputs.
+
+```{r setup}
+library(dplyr)
+library(readr)
+
+knitr::opts_chunk$set(echo = TRUE, message = FALSE)
+
+processed_dir <- "data_processed"
+split_files <- c(
+  train = file.path(processed_dir, "311_train_2020_2024_weather_svi.csv"),
+  test = file.path(processed_dir, "311_test_2025_weather_svi.csv")
+)
+sla_file <- file.path(processed_dir, "311_SLA_2024.csv")
+
+complaint_types <- c("HEAT/HOT WATER", "Rodent", "Street Condition")
+nyc_tz <- "America/New_York"
+
+require_files <- function(paths) {
+  missing <- paths[!file.exists(paths)]
+  if (length(missing)) {
+    stop("Missing project inputs: ", paste(missing, collapse = ", "), call. = FALSE)
+  }
+}
+```
+
+
+
+```{r}
+read_rebuild_input <- function(path, ...) {
+  data <- readr::read_csv(path, ..., show_col_types = FALSE)
+  issues <- readr::problems(data)
+
+  if (nrow(issues) > 0L) {
+    print(head(issues, 10), width = Inf)
+    stop("Parsing issues in ", path, call. = FALSE)
+  }
+
+  data
+}
+```
+
+
+## 2. Prepare the weather and SVI inputs
+
+The prepared files contain one row per request, previous-day Central Park weather, and 2022 SVI measures from the request's census tract. To regenerate them, set `rebuild_weather_svi` to `true` when knitting. That step replaces the two weather/SVI outputs using the selected 311 extracts, `weatherdata.csv`, `NEWYORK.csv`, and 2020 census tract boundaries.
+
+```{r rebuild-weather-svi, eval=params$rebuild_weather_svi}
+selected_files <- c(
+  train = file.path(processed_dir, "311_selected_2020_2024.csv"),
+  test = file.path(processed_dir, "311_selected_2025.csv")
+)
+require_files(c(selected_files, "weatherdata.csv", "NEWYORK.csv"))
+
+weather_lagged <- read_csv("weatherdata.csv", show_col_types = FALSE) |>
+  filter(
+    STATION == "USW00094728",
+    between(as.Date(DATE), as.Date("2019-12-31"), as.Date("2025-12-31"))
+  ) |>
+  transmute(
+    weather_date = as.Date(DATE),
+    request_day = weather_date + 1L,
+    tmax_c = TMAX / 10,
+    tmin_c = TMIN / 10,
+    tavg_c = (TMAX + TMIN) / 20,
+    precipitation_mm = PRCP / 10,
+    snowfall_mm = SNOW,
+    snow_depth_mm = SNWD
+  )
+
+nyc_counties <- c("005", "047", "061", "081", "085")
+
+svi_nyc <- read_csv(
+  "NEWYORK.csv",
+  col_types = cols(FIPS = col_character()),
+  show_col_types = FALSE
+) |>
+  filter(substr(FIPS, 1, 5) %in% paste0("36", nyc_counties)) |>
+  transmute(
+    tract_fips = FIPS,
+    poverty_pct_150 = na_if(EP_POV150, -999),
+    socioeconomic_vulnerability = na_if(RPL_THEME1, -999),
+    overall_vulnerability = na_if(RPL_THEMES, -999)
+  )
+
+nyc_tracts <- tigris::tracts(state = "NY", year = 2020, cb = FALSE) |>
+  filter(COUNTYFP %in% nyc_counties) |>
+  select(GEOID) |>
+  sf::st_transform(4326)
+
+prepare_weather_svi <- function(path) {
+  requests <- read_csv(
+    path, col_types = cols(unique_key = col_character()),
+    show_col_types = FALSE
+  ) |>
+    mutate(
+      created_day = as.Date(created_date),
+      closed_day = as.Date(closed_date),
+      days_to_close = as.integer(closed_day - created_day),
+      closed_within_7d = as.integer(
+        !is.na(days_to_close) & between(days_to_close, 0L, 7L)
+      ),
+      request_day = created_day,
+      tract_fips = NA_character_
+    ) |>
+    left_join(weather_lagged, by = "request_day", relationship = "many-to-one")
+
+  # Process coordinates in batches to limit memory use.
+  valid_rows <- which(is.finite(requests$longitude) & is.finite(requests$latitude))
+  batches <- split(valid_rows, ceiling(seq_along(valid_rows) / 100000L))
+
+  for (rows in batches) {
+    points <- sf::st_as_sf(
+      requests[rows, c("longitude", "latitude")],
+      coords = c("longitude", "latitude"), crs = 4326
+    )
+    matches <- sf::st_within(points, nyc_tracts)
+    requests$tract_fips[rows] <- vapply(matches, function(index) {
+      if (length(index) == 1L) nyc_tracts$GEOID[index] else NA_character_
+    }, character(1))
+  }
+
+  left_join(requests, svi_nyc, by = "tract_fips", relationship = "many-to-one")
+}
+
+for (split in names(split_files)) {
+  write_csv(prepare_weather_svi(selected_files[[split]]), split_files[[split]])
+}
+```
+
+## 3. Prepare the SLA lookup
+
+The deadlines use agency name, complaint type, and descriptor. The monthly API lookup recovers agency names and descriptors by request ID. Keys with conflicting published values are flagged before constructing the outcome.
+
+```{r prepare-sla}
+require_files(c(split_files, sla_file))
+
+clean_sla_text <- function(x) {
+  x <- stringr::str_to_lower(stringr::str_squish(x))
+  x[x %in% c("", "n/a", "na")] <- NA_character_
+  x
+}
+
+sla_clean <- read_csv(
+  sla_file, col_types = cols(.default = col_character()),
+  show_col_types = FALSE
+) |>
+  transmute(
+    agency_key = clean_sla_text(Agency),
+    problem_key = clean_sla_text(Problem),
+    detail_key = clean_sla_text(Problem_Details),
+    sla_text = clean_sla_text(SLA)
+  ) |>
+  distinct()
+```
+
+
+
+```{r download-sla-lookup}
+# Retry transient connection failures before restarting the month.
+fetch_311_page <- function(url, col_types, show_col_types) {
+  for (attempt in seq_len(3L)) {
+    result <- tryCatch(
+      readr::read_csv(url, col_types = col_types, show_col_types = show_col_types),
+      error = function(error) error
+    )
+    if (!inherits(result, "error")) return(result)
+    if (attempt < 3L) Sys.sleep(2^attempt)
+  }
+  stop(result)
+}
+
+month_starts <- seq.Date(
+  as.Date("2020-01-01"),
+  as.Date("2025-12-01"),
+  by = "month"
+)
+month_ends <- c(month_starts[-1], as.Date("2025-12-25"))
+
+sla_lookup_files <- file.path(
+  processed_dir,
+  paste0("311_sla_lookup_", format(month_starts, "%Y-%m"), ".csv")
+)
+
+for (i in seq_along(month_starts)) {
+  month_file <- sla_lookup_files[i]
+  if (file.exists(month_file)) next
+
+  where_month <- paste0(
+    "created_date >= '", format(month_starts[i]), "T00:00:00' ",
+    "AND created_date < '", format(month_ends[i]), "T00:00:00' ",
+    "AND complaint_type IN (", paste(shQuote(complaint_types, type = "sh"), collapse = ","), ")"
+  )
+
+  offset <- 0L
+  month_pages <- list()
+
+  repeat {
+    page_url <- paste0(
+      "https://data.cityofnewyork.us/resource/erm2-nwe9.csv",
+      "?$select=unique_key,agency_name,descriptor",
+      "&$where=", URLencode(where_month, reserved = TRUE),
+      "&$order=created_date,unique_key",
+      "&$limit=5000&$offset=", sprintf("%d", offset)
+    )
+
+    page <- fetch_311_page(
+      page_url,
+      col_types = readr::cols(.default = readr::col_character()),
+      show_col_types = FALSE
+    )
+    stopifnot(identical(names(page), c("unique_key", "agency_name", "descriptor")))
+
+    message(basename(month_file), " | offset ", offset,
+            " | rows retrieved: ", nrow(page))
+
+    month_pages[[length(month_pages) + 1L]] <- page
+    if (nrow(page) < 5000L) break
+    offset <- offset + nrow(page)
+  }
+
+  # Save the monthly lookup after all its pages have downloaded.
+  temp_file <- paste0(month_file, ".tmp")
+  readr::write_csv(dplyr::bind_rows(month_pages), temp_file)
+  stopifnot(file.rename(temp_file, month_file))
+  message("Saved ", basename(month_file))
+}
+
+request_sla_fields <- purrr::map_dfr(
+  sla_lookup_files,
+  ~ readr::read_csv(
+    .x,
+    col_types = readr::cols(.default = readr::col_character()),
+    show_col_types = FALSE
+  )
+) |>
+  dplyr::filter(!is.na(unique_key)) |>
+  dplyr::distinct()
+
+stopifnot(anyDuplicated(request_sla_fields$unique_key) == 0L)
+```
+
+## 4. Join SLAs and audit coverage
+
+```{r join-sla}
+# Keep one lookup row per SLA key and flag conflicting values.
+sla_lookup <- sla_clean |>
+  dplyr::filter(!is.na(agency_key), !is.na(problem_key)) |>
+  dplyr::group_by(agency_key, problem_key, detail_key) |>
+  dplyr::summarise(
+    n_sla_values = dplyr::n_distinct(sla_text, na.rm = TRUE),
+    sla_value = if (n_sla_values == 1L) {
+      unique(sla_text[!is.na(sla_text)])
+    } else {
+      NA_character_
+    },
+    .groups = "drop"
+  )
+
+join_request_sla <- function(path) {
+  requests <- readr::read_csv(
+    path,
+    col_types = readr::cols(
+      unique_key = readr::col_character(),
+      tract_fips = readr::col_character(),
+      created_date = readr::col_character(),
+      closed_date = readr::col_character()
+    ),
+    show_col_types = FALSE
+  )
+
+  joined <- requests |>
+    dplyr::left_join(
+      request_sla_fields,
+      by = "unique_key",
+      relationship = "many-to-one"
+    ) |>
+    dplyr::mutate(
+      agency_key = clean_sla_text(agency_name),
+      problem_key = clean_sla_text(complaint_type),
+      detail_key = clean_sla_text(descriptor)
+    ) |>
+    dplyr::left_join(
+      sla_lookup,
+      by = c("agency_key", "problem_key", "detail_key"),
+      relationship = "many-to-one"
+    ) |>
+    dplyr::mutate(
+      sla_match = dplyr::case_when(
+        is.na(n_sla_values) ~ "No matching SLA key",
+        n_sla_values > 1L ~ "Conflicting SLA values",
+        is.na(sla_value) | sla_value == "sla not managed by 311" ~
+          "No published deadline",
+        TRUE ~ "SLA value found"
+      )
+    )
+
+  stopifnot(nrow(joined) == nrow(requests))
+  joined
+}
+
+train_sla <- join_request_sla(split_files[["train"]])
+test_sla <- join_request_sla(split_files[["test"]])
+
+# Audit data coverage and confirm one row per request.
+audit_columns <- c("unique_key", "agency_name", "tmax_c", "tmin_c",
+                   "tract_fips", "overall_vulnerability")
+
+input_audit <- bind_rows(
+  train = select(train_sla, all_of(audit_columns)),
+  test = select(test_sla, all_of(audit_columns)),
+  .id = "split"
+) |>
+  summarise(
+    requests = n(),
+    unique_requests = n_distinct(unique_key, na.rm = TRUE),
+    agency_name_available = sum(!is.na(agency_name)),
+    previous_day_weather = sum(!is.na(tmax_c) & !is.na(tmin_c)),
+    tract_match = sum(!is.na(tract_fips)),
+    svi_available = sum(!is.na(overall_vulnerability)),
+    .by = split
+  )
+
+stopifnot(all(input_audit$requests == input_audit$unique_requests))
+print(input_audit, width = Inf)
+
+# Report SLA match coverage for each complaint type and split.
+sla_match_summary <- dplyr::bind_rows(
+  train = dplyr::count(train_sla, complaint_type, sla_match, name = "requests"),
+  test = dplyr::count(test_sla, complaint_type, sla_match, name = "requests"),
+  .id = "split"
+) |>
+  dplyr::group_by(split, complaint_type) |>
+  dplyr::mutate(pct = round(100 * requests / sum(requests), 1)) |>
+  dplyr::ungroup()
+
+print(sla_match_summary, n = Inf)
+```
+
+## 5. Define and check the outcomes
+
+`missed_sla` is 1 for a missed deadline, 0 for closure by the deadline, and missing when the deadline or outcome cannot be determined. We interpret day-based SLAs as calendar days and restrict each split to deadlines before its observation cutoff. This assumes the source closure records cover both cutoffs. The seven-day summary uses the existing label from the prepared files.
+
+```{r create-sla-outcome}
+add_sla_outcome <- function(data, cutoff) {
+  data |>
+    dplyr::mutate(
+      sla_days = readr::parse_integer(
+        stringr::str_match(sla_value, "^(\\d+) days?$")[, 2]
+      ),
+
+      # Parse the NYC timestamps in local time.
+      created_at = lubridate::ymd_hms(
+        as.character(created_date), tz = nyc_tz, quiet = TRUE, truncated = 3
+      ),
+      closed_at = lubridate::ymd_hms(
+        as.character(closed_date), tz = nyc_tz, quiet = TRUE, truncated = 3
+      ),
+
+      sla_deadline = created_at + lubridate::days(sla_days),
+
+      # Count a request as late only if its full deadline was observable.
+      missed_sla = dplyr::case_when(
+        sla_match != "SLA value found" ~ NA_integer_,
+        is.na(sla_deadline) | sla_deadline >= cutoff ~ NA_integer_,
+        (!is.na(closed_date) & is.na(closed_at)) |
+          (!is.na(closed_at) & closed_at < created_at) ~ NA_integer_,
+        !is.na(closed_at) & closed_at <= sla_deadline ~ 0L,
+        TRUE ~ 1L
+      )
+    )
+}
+
+train_sla <- add_sla_outcome(
+  train_sla, as.POSIXct("2025-01-01", tz = nyc_tz)
+)
+test_sla <- add_sla_outcome(
+  test_sla, as.POSIXct("2026-01-01", tz = nyc_tz)
+)
+
+# Check how many requests can be used for the SLA analysis.
+dplyr::bind_rows(
+  train = dplyr::count(train_sla, complaint_type, missed_sla),
+  test = dplyr::count(test_sla, complaint_type, missed_sla),
+  .id = "split"
+) |>
+  print(n = Inf)
+```
+
+```{r summarize-seven-day-outcome}
+seven_day_summary <- bind_rows(
+  train = select(train_sla, complaint_type, closed_within_7d),
+  test = select(test_sla, complaint_type, closed_within_7d),
+  .id = "split"
+) |>
+  summarise(
+    requests = n(),
+    n_closed_within_7d = sum(closed_within_7d == 1L, na.rm = TRUE),
+    n_not_closed_within_7d = sum(closed_within_7d == 0L, na.rm = TRUE),
+    n_missing_outcome = sum(is.na(closed_within_7d)),
+    closure_rate = mean(closed_within_7d == 1L, na.rm = TRUE),
+    .by = c(split, complaint_type)
+  )
+
+print(seven_day_summary, n = Inf, width = Inf)
+```
+
+## 6. Fit the baseline and models
+
+Use the same classifiable requests for all comparisons. The baseline uses historical risk by complaint type and borough. Logistic regression and the shallow classification tree use complaint type, submission month, and submission hour to isolate the effect of changing the model. All three learn from training data only.
+
+```{r prepare-model-data}
+prepare_model_data <- function(data) {
+  data |>
+    filter(!is.na(missed_sla)) |>
+    transmute(
+      unique_key, complaint_type, borough, missed_sla,
+      request_month = factor(lubridate::month(created_at), levels = 1:12),
+      request_hour = factor(lubridate::hour(created_at), levels = 0:23),
+      overall_vulnerability
+    )
+}
+
+train_sla_model <- prepare_model_data(train_sla)
+test_sla_model <- prepare_model_data(test_sla)
+```
+
+```{r fit-models}
+overall_train_rate <- mean(train_sla_model$missed_sla)
+baseline_rates <- train_sla_model |>
+  summarise(
+    baseline_prob = mean(missed_sla),
+    .by = c(complaint_type, borough)
+  )
+
+sla_logistic <- glm(
+  missed_sla ~ complaint_type + request_month + request_hour,
+  data = train_sla_model,
+  family = binomial(),
+  na.action = na.fail
+)
+
+sla_tree <- rpart::rpart(
+  factor(missed_sla, levels = c(0, 1)) ~
+    complaint_type + request_month + request_hour,
+  data = train_sla_model,
+  method = "class",
+  control = rpart::rpart.control(maxdepth = 6, minbucket = 500, cp = 0, xval = 0)
+)
+```
+
+
+
+```{r}
+# Train on 2020–2023 outcomes that were observable before 2024.
+validation_start <- as.POSIXct("2024-01-01", tz = nyc_tz)
+
+forest_fit_data <- train_sla |>
+  filter(created_at < validation_start, sla_deadline < validation_start) |>
+  prepare_model_data()
+
+forest_validation <- train_sla |>
+  filter(created_at >= validation_start) |>
+  prepare_model_data()
+
+fit_forest <- function(data, node_size) {
+  ranger::ranger(
+    factor(missed_sla, levels = c(0, 1)) ~
+      complaint_type + request_month + request_hour,
+    data = data,
+    probability = TRUE,
+    num.trees = 200,
+    mtry = 2,
+    min.node.size = node_size,
+    seed = 2026
+  )
+}
+
+forest_probability <- function(model, data) {
+  predict(model, data = data)$predictions[, "1"]
+}
+
+# Choose the node size with the lowest 2024 Brier score.
+node_sizes <- c(100L, 500L)
+validation_forests <- lapply(
+  node_sizes, function(size) fit_forest(forest_fit_data, size)
+)
+validation_probabilities <- lapply(
+  validation_forests, forest_probability, data = forest_validation
+)
+
+forest_tuning <- tibble::tibble(
+  min_node_size = node_sizes,
+  validation_brier = vapply(
+    validation_probabilities,
+    function(prob) mean((forest_validation$missed_sla - prob)^2),
+    numeric(1)
+  )
+)
+
+best_forest <- which.min(forest_tuning$validation_brier)
+validation_prob <- validation_probabilities[[best_forest]]
+print(forest_tuning)
+
+# Pick an alert threshold by maximizing F1 on 2024 validation data.
+threshold_results <- purrr::map_dfr(seq(0.01, 0.99, by = 0.01), function(cutoff) {
+  actual <- forest_validation$missed_sla == 1L
+  alerted <- validation_prob >= cutoff
+
+  tp <- sum(alerted & actual)
+  fp <- sum(alerted & !actual)
+  fn <- sum(!alerted & actual)
+
+  tibble::tibble(
+    threshold = cutoff,
+    f1 = 2 * tp / (2 * tp + fp + fn)
+  )
+})
+
+forest_threshold <- threshold_results |>
+  arrange(desc(f1), desc(threshold)) |>
+  slice_head(n = 1)
+
+print(forest_threshold)
+
+# Refit using all classifiable 2020–2024 training requests.
+sla_forest <- fit_forest(train_sla_model, node_sizes[best_forest])
+
+```
+
+
+## 7. Evaluate on the 2025 holdout
+
+Compare the average predicted risk with the observed miss rate within each complaint type. Lower Brier scores indicate more accurate probability predictions on the same requests.
+
+```{r evaluate-models}
+sla_predictions <- test_sla_model |>
+  left_join(
+    baseline_rates, by = c("complaint_type", "borough"),
+    relationship = "many-to-one", na_matches = "never"
+  ) |>
+  mutate(
+    baseline_prob = coalesce(baseline_prob, overall_train_rate),
+    logistic_prob = predict(sla_logistic, newdata = test_sla_model, type = "response"),
+    tree_prob = predict(sla_tree, newdata = test_sla_model, type = "prob")[, "1"],
+    forest_prob = forest_probability(sla_forest, test_sla_model)
+  )
+
+sla_model_comparison <- sla_predictions |>
+  tidyr::pivot_longer(
+    c(baseline_prob, logistic_prob, tree_prob,  forest_prob),
+    names_to = "model", 
+    names_pattern = "(.*)_prob",
+    values_to = "predicted_risk"
+  ) |>
+  summarise(
+    requests = n(),
+    observed_miss_rate = mean(missed_sla),
+    predicted_miss_rate = mean(predicted_risk),
+    brier_score = mean((missed_sla - predicted_risk)^2),
+    .by = c(complaint_type, model)
+  )
+
+print(sla_model_comparison, n = Inf, width = Inf)
+
+forest_alert_results <- sla_predictions |>
+  mutate(alerted = forest_prob >= forest_threshold$threshold) |>
+  summarise(
+    requests = n(),
+    alerts = sum(alerted),
+    missed_deadlines = sum(missed_sla == 1L),
+    true_alerts = sum(alerted & missed_sla == 1L),
+    .by = complaint_type
+  ) |>
+  mutate(
+    precision = true_alerts / na_if(alerts, 0L),
+    recall = true_alerts / na_if(missed_deadlines, 0L),
+    f1 = 2 * true_alerts / na_if(alerts + missed_deadlines, 0L)
+  )
+
+print(forest_alert_results, n = Inf, width = Inf)
+```
+
+```{r}
+
+# ROC AUC uses average ranks to account for tied predictions.
+roc_auc <- function(outcome, risk) {
+  n_missed <- sum(outcome == 1L)
+  n_on_time <- sum(outcome == 0L)
+
+  if (n_missed == 0L || n_on_time == 0L) return(NA_real_)
+
+  ranks <- rank(risk, ties.method = "average")
+  (sum(ranks[outcome == 1L]) - n_missed * (n_missed + 1) / 2) /
+    (n_missed * as.double(n_on_time))
+}
+
+sla_ranking <- sla_predictions |>
+  tidyr::pivot_longer(
+    c(baseline_prob, logistic_prob, tree_prob, forest_prob),
+    names_to = "model",
+    names_pattern = "(.*)_prob",
+    values_to = "risk"
+  ) |>
+  summarise(
+    auc = roc_auc(missed_sla, risk),
+    .by = c(complaint_type, model)
+  )
+
+print(sla_ranking, n = Inf)
+
+```
+
+
+```{r}
+# Choose the majority class using training data only.
+majority_class <- as.integer(mean(train_sla_model$missed_sla) >= 0.5)
+
+majority_results <- sla_predictions |>
+  summarise(
+    requests = n(),
+    actual_misses = sum(missed_sla == 1L),
+    accuracy = mean(missed_sla == majority_class),
+    recall = sum(missed_sla == 1L & majority_class == 1L) /
+      na_if(actual_misses, 0L),
+    brier = mean((missed_sla - majority_class)^2),
+    .by = complaint_type
+  )
+
+print(majority_results, width = Inf)
+
+# Compare predicted and observed miss rates in fixed risk bands.
+sla_calibration <- sla_predictions |>
+  tidyr::pivot_longer(
+    c(baseline_prob, logistic_prob, tree_prob, forest_prob),
+    names_to = "model",
+    names_pattern = "(.*)_prob",
+    values_to = "risk"
+  ) |>
+  mutate(risk_band = cut(risk, seq(0, 1, by = 0.05),
+                         include.lowest = TRUE)) |>
+  summarise(
+    requests = n(),
+    predicted = mean(risk),
+    observed = mean(missed_sla),
+    .by = c(complaint_type, model, risk_band)
+  )
+
+ggplot2::ggplot(
+  sla_calibration,
+  ggplot2::aes(predicted, observed, color = model, size = requests)
+) +
+  ggplot2::geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  ggplot2::geom_point(alpha = 0.8) +
+  ggplot2::facet_wrap(~ complaint_type) +
+  ggplot2::scale_x_continuous(labels = scales::label_percent()) +
+  ggplot2::scale_y_continuous(labels = scales::label_percent()) +
+  ggplot2::labs(
+    title = "SLA risk calibration on the 2025 holdout",
+    x = "Average predicted miss rate",
+    y = "Observed miss rate",
+    color = "Model",
+    size = "Requests"
+  ) +
+  ggplot2::theme_minimal()
+```
+
+
+
+
+```{r weather-ablation}
+
+weather_fields <- c("tavg_c", "precipitation_mm", "snowfall_mm")
+
+# Use the same temporal split as the random forest validation.
+weather_candidates <- train_sla |>
+  filter(!is.na(missed_sla)) |>
+  mutate(
+    period = case_when(
+      created_at < validation_start & sla_deadline < validation_start ~ "Fit",
+      created_at >= validation_start ~ "Validation"
+    ),
+    weather_complete = if_all(all_of(weather_fields), is.finite),
+    request_month = factor(lubridate::month(created_at), levels = 1:12),
+    request_hour = factor(lubridate::hour(created_at), levels = 0:23)
+  ) |>
+  filter(!is.na(period))
+
+# Report how many eligible requests lack complete weather data.
+weather_coverage <- weather_candidates |>
+  summarise(
+    eligible = n(),
+    included = sum(weather_complete),
+    excluded = sum(!weather_complete),
+    .by = c(period, complaint_type)
+  )
+
+print(weather_coverage, n = Inf, width = Inf)
+
+weather_fit <- weather_candidates |>
+  filter(period == "Fit", weather_complete)
+
+weather_validation <- weather_candidates |>
+  filter(period == "Validation", weather_complete)
+
+intake_formula <- missed_sla ~ complaint_type + request_month + request_hour
+
+intake_model <- glm(
+  intake_formula, data = weather_fit,
+  family = binomial(), na.action = na.fail
+)
+
+intake_weather_model <- glm(
+  update(intake_formula, . ~ . + tavg_c + precipitation_mm + snowfall_mm),
+  data = weather_fit, family = binomial(), na.action = na.fail
+)
+
+weather_predictions <- weather_validation |>
+  transmute(
+    complaint_type,
+    missed_sla,
+    intake_risk = predict(intake_model, newdata = weather_validation,
+                          type = "response"),
+    weather_risk = predict(intake_weather_model, newdata = weather_validation,
+                           type = "response")
+  )
+
+# Reuse the ROC AUC function from sla-ranking.
+weather_results <- bind_rows(
+  weather_predictions,
+  mutate(weather_predictions, complaint_type = "Overall")
+) |>
+  summarise(
+    requests = n(),
+    intake_brier = mean((missed_sla - intake_risk)^2),
+    weather_brier = mean((missed_sla - weather_risk)^2),
+    intake_auc = roc_auc(missed_sla, intake_risk),
+    weather_auc = roc_auc(missed_sla, weather_risk),
+    .by = complaint_type
+  ) |>
+  mutate(
+    brier_improvement = intake_brier - weather_brier,
+    auc_improvement = weather_auc - intake_auc
+  )
+
+print(weather_results, n = Inf, width = Inf)
+```
+
+
+
+```{r}
+
+rate_or_na <- function(x) {
+  if (any(!is.na(x))) mean(x, na.rm = TRUE) else NA_real_
+}
+
+svi_equity <- test_sla |>
+  select(unique_key, complaint_type, overall_vulnerability,
+         missed_sla, closed_within_7d, days_to_close) |>
+  left_join(
+    select(sla_predictions, unique_key, logistic_prob),
+    by = "unique_key",
+    relationship = "one-to-one"
+  ) |>
+  mutate(
+    # Fixed bands of the published SVI percentile score, from 0 to 1.
+    svi_band = cut(
+      overall_vulnerability,
+      breaks = c(0, 0.25, 0.50, 0.75, 1),
+      labels = c("0–25%", "25–50%", "50–75%", "75–100%"),
+      include.lowest = TRUE
+    ),
+    svi_band = coalesce(as.character(svi_band), "Missing"),
+    # Exclude negative closure times from the seven-day comparison.
+    missed_7d = if_else(
+      !is.na(days_to_close) & days_to_close < 0,
+      NA_integer_,
+      1L - closed_within_7d
+    )
+  ) |>
+  summarise(
+    requests = n(),
+    sla_labeled = sum(!is.na(missed_sla)),
+    sla_coverage = mean(!is.na(missed_sla)),
+    observed_sla_miss = rate_or_na(missed_sla),
+    predicted_sla_miss = rate_or_na(
+      if_else(!is.na(missed_sla), logistic_prob, NA_real_)
+    ),
+    seven_day_labeled = sum(!is.na(missed_7d)),
+    observed_7d_miss = rate_or_na(missed_7d),
+    .by = c(complaint_type, svi_band)
+  ) |>
+  mutate(observed_minus_predicted = observed_sla_miss - predicted_sla_miss) |>
+  arrange(complaint_type, svi_band)
+
+print(svi_equity, n = Inf, width = Inf)
+
+```
+
+
+
+```{r}
+svi_fit <- forest_fit_data |>
+  filter(between(overall_vulnerability, 0, 1))
+
+svi_validation <- forest_validation |>
+  filter(between(overall_vulnerability, 0, 1))
+
+svi_sample_sizes <- tibble::tibble(
+  period = c("2020–2023 fit", "2024 validation"),
+  eligible = c(nrow(forest_fit_data), nrow(forest_validation)),
+  included = c(nrow(svi_fit), nrow(svi_validation))
+) |>
+  mutate(excluded = eligible - included)
+
+print(svi_sample_sizes)
+
+svi_base_formula <- missed_sla ~
+  complaint_type + request_month + request_hour
+
+model_without_svi <- glm(
+  svi_base_formula, data = svi_fit,
+  family = binomial(), na.action = na.fail
+)
+
+model_with_svi <- glm(
+  update(svi_base_formula, . ~ . + overall_vulnerability),
+  data = svi_fit, family = binomial(), na.action = na.fail
+)
+
+svi_ablation_results <- svi_validation |>
+  transmute(
+    complaint_type,
+    missed_sla,
+    without_svi = predict(model_without_svi, svi_validation, type = "response"),
+    with_svi = predict(model_with_svi, svi_validation, type = "response")
+  ) |>
+  summarise(
+    requests = n(),
+    brier_without_svi = mean((missed_sla - without_svi)^2),
+    brier_with_svi = mean((missed_sla - with_svi)^2),
+    auc_without_svi = roc_auc(missed_sla, without_svi),
+    auc_with_svi = roc_auc(missed_sla, with_svi),
+    .by = complaint_type
+  )
+
+print(svi_ablation_results, width = Inf)
+```
+
+
+```{r}
+nyc_boroughs <- c("BRONX", "BROOKLYN", "MANHATTAN", "QUEENS", "STATEN ISLAND")
+
+street_borough <- test_sla |>
+  filter(complaint_type == "Street Condition") |>
+  mutate(borough = toupper(trimws(borough))) |>
+  summarise(
+    requests = n(),
+    seven_day_labeled = sum(
+      !is.na(closed_within_7d) &
+        (is.na(days_to_close) | days_to_close >= 0)
+    ),
+    missed_7d = sum(
+      closed_within_7d == 0L &
+        (is.na(days_to_close) | days_to_close >= 0),
+      na.rm = TRUE
+    ),
+    sla_labeled = sum(!is.na(missed_sla)),
+    sla_misses = sum(missed_sla == 1L, na.rm = TRUE),
+    .by = borough
+  ) |>
+  mutate(
+    seven_day_miss_rate = missed_7d / na_if(seven_day_labeled, 0L),
+    sla_coverage = sla_labeled / requests,
+    sla_miss_rate = sla_misses / na_if(sla_labeled, 0L),
+    mapped = borough %in% nyc_boroughs
+  ) |>
+  arrange(desc(seven_day_miss_rate))
+
+print(street_borough, n = Inf, width = Inf)
+
+```
+
+
+```{r street-condition-borough-map, fig.width=8, fig.height=6, message=FALSE}
+borough_keys <- tibble::tribble(
+  ~COUNTYFP, ~borough,
+  "005", "BRONX",
+  "047", "BROOKLYN",
+  "061", "MANHATTAN",
+  "081", "QUEENS",
+  "085", "STATEN ISLAND"
+)
+
+# Combine NYC census tracts into the five borough boundaries.
+borough_map <- tigris::tracts(state = "NY", year = 2020, cb = TRUE) |>
+  dplyr::inner_join(borough_keys, by = "COUNTYFP") |>
+  sf::st_transform(32118) |>
+  dplyr::group_by(borough) |>
+  dplyr::summarise(.groups = "drop") |>
+  dplyr::left_join(
+    dplyr::filter(street_borough, mapped),
+    by = "borough",
+    relationship = "one-to-one"
+  )
+
+# Place each borough name and rate inside its boundary.
+borough_labels <- borough_map |>
+  sf::st_point_on_surface() |>
+  dplyr::mutate(
+    label = paste(
+      stringr::str_to_title(borough),
+      scales::percent(seven_day_miss_rate, accuracy = 0.1),
+      sep = "\n"
+    )
+  )
+
+ggplot2::ggplot(borough_map) +
+  ggplot2::geom_sf(
+    ggplot2::aes(fill = seven_day_miss_rate),
+    color = "white",
+    linewidth = 0.5
+  ) +
+  ggplot2::geom_sf_label(
+    data = borough_labels,
+    mapping = ggplot2::aes(label = label),
+    fill = "white",
+    color = "#17324d",
+    size = 3,
+    fontface = "bold",
+    inherit.aes = FALSE
+  ) +
+  ggplot2::scale_fill_gradient(
+    low = "#deebf7",
+    high = "#08519c",
+    labels = scales::label_percent(accuracy = 1),
+    name = "Seven-day miss rate"
+  ) +
+  ggplot2::labs(
+    title = "Street Condition requests open after seven days",
+    subtitle = "Share of 2025 NYC 311 requests by borough",
+    caption = paste0(
+      "Mapped rates exclude 131 requests with unspecified borough\n",
+      "and one record with a negative closure time."
+    )
+  ) +
+  ggplot2::theme_void() +
+  ggplot2::theme(
+    plot.caption = ggplot2::element_text(hjust = 0),
+    plot.margin = ggplot2::margin(10, 14, 10, 14)
+  )
+```
+
+
+
+```{r street-condition-borough-trends, fig.width=9, fig.height=5}
+# Keep the fields needed for the yearly comparison.
+trend_fields <- c(
+  "complaint_type", "borough", "created_at",
+  "days_to_close", "closed_within_7d"
+)
+
+street_borough_year <- dplyr::bind_rows(
+  dplyr::select(train_sla, dplyr::all_of(trend_fields)),
+  dplyr::select(test_sla, dplyr::all_of(trend_fields))
+) |>
+  dplyr::filter(complaint_type == "Street Condition") |>
+  dplyr::mutate(
+    borough = toupper(trimws(borough)),
+    year = lubridate::year(created_at)
+  ) |>
+  dplyr::filter(
+    year %in% 2020:2025,
+    format(created_at, "%m-%d", tz = "America/New_York") <= "12-24",
+    borough %in% nyc_boroughs,
+    !is.na(closed_within_7d),
+    is.na(days_to_close) | days_to_close >= 0
+  ) |>
+  dplyr::summarise(
+    requests = dplyr::n(),
+    missed_7d = sum(closed_within_7d == 0L),
+    seven_day_miss_rate = missed_7d / requests,
+    .by = c(year, borough)
+  ) |>
+  dplyr::mutate(borough = stringr::str_to_title(borough)) |>
+  dplyr::arrange(year, seven_day_miss_rate)
+
+print(street_borough_year, n = Inf, width = Inf)
+
+ggplot2::ggplot(
+  street_borough_year,
+  ggplot2::aes(year, seven_day_miss_rate, color = borough)
+) +
+  ggplot2::geom_line(linewidth = 0.9) +
+  ggplot2::geom_point(size = 2.3) +
+  ggplot2::scale_x_continuous(breaks = 2020:2025) +
+  ggplot2::scale_y_continuous(labels = scales::label_percent(accuracy = 1)) +
+  ggplot2::scale_color_brewer(palette = "Dark2") +
+  ggplot2::labs(
+    title = "Seven-day closure delays for Street Condition requests",
+    subtitle = "NYC 311 requests submitted January 1 through December 24 each year",
+    x = NULL,
+    y = "Share not recorded closed within seven days",
+    color = "Borough"
+  ) +
+  ggplot2::theme_minimal(base_size = 12) +
+  ggplot2::theme(panel.grid.minor = ggplot2::element_blank())
+```
+
+
+```{r street-condition-tract-map, fig.width=8, fig.height=6, message=FALSE}
+
+# Map tracts with at least 30 scored requests to limit small-sample noise.
+min_tract_requests <- 30L
+
+street_tract <- test_sla |>
+  dplyr::filter(complaint_type == "Street Condition", !is.na(tract_fips)) |>
+  dplyr::select(unique_key, tract_fips) |>
+  dplyr::inner_join(
+    dplyr::select(sla_predictions, unique_key, missed_sla, logistic_prob),
+    by = "unique_key",
+    relationship = "one-to-one"
+  ) |>
+  dplyr::filter(!is.na(missed_sla), is.finite(logistic_prob)) |>
+  dplyr::summarise(
+    requests = dplyr::n(),
+    observed_rate = mean(missed_sla),
+    predicted_rate = mean(logistic_prob),
+    .by = tract_fips
+  ) |>
+  dplyr::mutate(gap_pp = 100 * (observed_rate - predicted_rate))
+
+tract_map <- tigris::tracts(state = "NY", year = 2020, cb = TRUE) |>
+  dplyr::filter(COUNTYFP %in% borough_keys$COUNTYFP) |>
+  sf::st_transform(32118) |>
+  dplyr::left_join(
+    dplyr::filter(street_tract, requests >= min_tract_requests),
+    by = c("GEOID" = "tract_fips"),
+    relationship = "one-to-one"
+  )
+
+limit <- max(abs(tract_map$gap_pp), 1, na.rm = TRUE)
+
+# Report how many tracts and requests appear on the map.
+tract_map_coverage <- tract_map |>
+  sf::st_drop_geometry() |>
+  tibble::as_tibble() |>
+  dplyr::summarise(
+    tracts_shown = sum(!is.na(gap_pp)),
+    requests_shown = sum(requests, na.rm = TRUE),
+    tract_linked_requests = sum(street_tract$requests)
+  )
+
+print(tract_map_coverage, width = Inf)
+
+
+
+ggplot2::ggplot(tract_map) +
+  ggplot2::geom_sf(
+    ggplot2::aes(fill = gap_pp),
+    color = "white",
+    linewidth = 0.1
+  ) +
+  ggplot2::geom_sf(
+    data = borough_map,
+    fill = NA,
+    color = "grey30",
+    linewidth = 0.35,
+    inherit.aes = FALSE
+  ) +
+  ggplot2::scale_fill_gradient2(
+    low = "#2166ac", mid = "white", high = "#b2182b",
+    midpoint = 0, limits = c(-limit, limit),
+    na.value = "grey85",
+    name = "Observed minus\npredicted (pp)"
+  ) +
+  ggplot2::labs(
+    title = "Where predicted Street Condition delays differed from observed delays",
+    subtitle = "2025 NYC 311 requests with a classifiable SLA outcome",
+    caption = paste(
+      "Red indicates underprediction. Blue indicates overprediction.",
+      "Gray indicates fewer than 30 scored requests or no scored requests.",
+      sep = "\n"
+    )
+  ) +
+  ggplot2::theme_void() +
+  ggplot2::theme(
+    plot.caption = ggplot2::element_text(hjust = 0),
+    plot.margin = ggplot2::margin(10, 14, 10, 14)
+  )
+```
+
+|>
+  print(width = Inf)
+
+## 8. Remaining work for the report
+
+1. Compare a third model type and any additional intake predictors using validation within 2020–2024. Report the final comparison on the same 2025 requests, including precision and recall for missed deadlines at a threshold set using validation data.
+2. Compare observed and predicted risk across SVI groups within complaint type. Report how missing SLA labels and SVI values affect who is represented.
+3. Compare the SLA findings with the seven-day analysis. Write the executive summary and technical appendix, including the literature review, agency implications, limitations, and GenAI disclosure.
