@@ -863,6 +863,163 @@ svi_ablation_results <- svi_validation |>
 print(svi_ablation_results, width = Inf)
 ```
 
+## 7b. Combined model: borough, descriptor, calendar, weather, and SVI together
+
+The ablations above add one predictor at a time to the same intake-only model. Here we add borough, problem descriptor, weekday, holiday, weather, and SVI together into a single model, fit on the same 2020–2024 classifiable requests, and compare Brier score and AUC against the intake-only model on the 2025 holdout. A bootstrap on the holdout tests whether the improvement is distinguishable from zero.
+
+```{r full-model-data}
+# NYSE holidays are a transparent, reproducible proxy for days city offices
+# are likely closed. They omit a few city-specific holidays (e.g. Veterans Day).
+holiday_dates <- as.Date(timeDate::holidayNYSE(2019:2026))
+
+# Collapse descriptors below 100 training occurrences, and lock the factor
+# levels so an unseen test-only descriptor also lands in "Other".
+descriptor_counts <- table(train_sla$descriptor[!is.na(train_sla$missed_sla)])
+common_descriptors <- names(descriptor_counts)[descriptor_counts >= 100]
+descriptor_levels <- c(common_descriptors, "Other")
+
+prepare_full_model_data <- function(data) {
+  data |>
+    filter(!is.na(missed_sla)) |>
+    mutate(
+      borough_clean = na_if(toupper(trimws(borough)), "UNSPECIFIED"),
+      descriptor_level = factor(
+        forcats::fct_other(
+          factor(descriptor), keep = common_descriptors, other_level = "Other"
+        ),
+        levels = descriptor_levels
+      ),
+      request_weekday = factor(lubridate::wday(created_at, label = TRUE)),
+      is_holiday = as.integer(as.Date(created_at) %in% holiday_dates),
+      request_month = factor(lubridate::month(created_at), levels = 1:12),
+      request_hour = factor(lubridate::hour(created_at), levels = 0:23)
+    ) |>
+    filter(
+      !is.na(borough_clean), !is.na(descriptor_level),
+      if_all(c(tavg_c, precipitation_mm, snowfall_mm), is.finite),
+      between(overall_vulnerability, 0, 1)
+    ) |>
+    transmute(
+      unique_key, complaint_type, missed_sla,
+      borough = borough_clean, descriptor_level, request_weekday, is_holiday,
+      request_month, request_hour,
+      tavg_c, precipitation_mm, snowfall_mm, overall_vulnerability
+    )
+}
+
+train_full_model <- prepare_full_model_data(train_sla)
+test_full_model <- prepare_full_model_data(test_sla)
+
+# Report how many classifiable requests the added predictors exclude.
+full_model_coverage <- tibble::tibble(
+  split = c("train", "test"),
+  eligible = c(sum(!is.na(train_sla$missed_sla)), sum(!is.na(test_sla$missed_sla))),
+  included = c(nrow(train_full_model), nrow(test_full_model))
+) |>
+  mutate(excluded = eligible - included)
+
+print(full_model_coverage, width = Inf)
+```
+
+```{r full-model-fit}
+intake_formula_combined <- missed_sla ~ complaint_type + request_month + request_hour
+
+full_formula_combined <- update(
+  intake_formula_combined,
+  . ~ . + borough + descriptor_level + request_weekday + is_holiday +
+    tavg_c + precipitation_mm + snowfall_mm + overall_vulnerability
+)
+
+combined_intake_model <- glm(
+  intake_formula_combined, data = train_full_model,
+  family = binomial(), na.action = na.fail
+)
+
+combined_full_model <- glm(
+  full_formula_combined, data = train_full_model,
+  family = binomial(), na.action = na.fail
+)
+
+combined_predictions <- test_full_model |>
+  transmute(
+    complaint_type, missed_sla,
+    intake_risk = predict(combined_intake_model, newdata = test_full_model, type = "response"),
+    full_risk = predict(combined_full_model, newdata = test_full_model, type = "response")
+  )
+```
+
+```{r full-model-compare}
+# Reuse the roc_auc() rank-based implementation from Section 7.
+combined_results <- bind_rows(
+  combined_predictions,
+  mutate(combined_predictions, complaint_type = "Overall")
+) |>
+  summarise(
+    requests = n(),
+    intake_brier = mean((missed_sla - intake_risk)^2),
+    full_brier = mean((missed_sla - full_risk)^2),
+    intake_auc = roc_auc(missed_sla, intake_risk),
+    full_auc = roc_auc(missed_sla, full_risk),
+    .by = complaint_type
+  ) |>
+  mutate(
+    brier_improvement = intake_brier - full_brier,
+    auc_improvement = full_auc - intake_auc
+  )
+
+print(combined_results, n = Inf, width = Inf)
+```
+
+```{r full-model-significance}
+# Bootstrap the 2025 holdout to test whether the combined model's
+# improvement over the intake-only model differs from zero.
+set.seed(2026)
+n_boot <- 500
+
+bootstrap_improvement <- function(data) {
+  rows <- seq_len(nrow(data))
+  purrr::map_dfr(seq_len(n_boot), function(i) {
+    boot <- data[sample(rows, length(rows), replace = TRUE), ]
+    tibble::tibble(
+      brier_improvement = mean((boot$missed_sla - boot$intake_risk)^2) -
+        mean((boot$missed_sla - boot$full_risk)^2),
+      auc_improvement = roc_auc(boot$missed_sla, boot$full_risk) -
+        roc_auc(boot$missed_sla, boot$intake_risk)
+    )
+  })
+}
+
+summarize_bootstrap <- function(group_label, deltas) {
+  tibble::tibble(
+    complaint_type = group_label,
+    brier_improvement_ci_lo = unname(quantile(deltas$brier_improvement, 0.025)),
+    brier_improvement_ci_hi = unname(quantile(deltas$brier_improvement, 0.975)),
+    brier_p_value = 2 * min(
+      mean(deltas$brier_improvement <= 0), mean(deltas$brier_improvement >= 0)
+    ),
+    auc_improvement_ci_lo = unname(quantile(deltas$auc_improvement, 0.025)),
+    auc_improvement_ci_hi = unname(quantile(deltas$auc_improvement, 0.975)),
+    auc_p_value = 2 * min(
+      mean(deltas$auc_improvement <= 0), mean(deltas$auc_improvement >= 0)
+    )
+  )
+}
+
+combined_significance <- purrr::map_dfr(
+  c(complaint_types, "Overall"),
+  function(type) {
+    subset_data <- if (type == "Overall") {
+      combined_predictions
+    } else {
+      filter(combined_predictions, complaint_type == type)
+    }
+    summarize_bootstrap(type, bootstrap_improvement(subset_data))
+  }
+)
+
+print(combined_significance, n = Inf, width = Inf)
+```
+
 
 ```{r}
 nyc_boroughs <- c("BRONX", "BROOKLYN", "MANHATTAN", "QUEENS", "STATEN ISLAND")
@@ -1105,9 +1262,6 @@ ggplot2::ggplot(tract_map) +
     plot.margin = ggplot2::margin(10, 14, 10, 14)
   )
 ```
-
-|>
-  print(width = Inf)
 
 ## 8. Remaining work for the report
 
